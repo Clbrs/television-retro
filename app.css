@@ -215,7 +215,7 @@ button:focus-visible { outline: 4px solid #f2c879; outline-offset: 4px; }
 .modo-tv { cursor: none; }
 
 /* ---------- Avisos ---------- */
-#aviso { position: fixed; right: 18px; bottom: 18px; display: none; z-index: 5; }
+#aviso { position: fixed; left: 18px; top: 18px; display: none; z-index: 6; }   /* arriba a la izquierda: abajo a la derecha tapaba «elegir capítulo» */
 #aviso.visible { display: block; }
 #reintentar { display: grid; place-items: center; width: 72px; height: 72px; border-radius: 50%; background: var(--rojo); color: #fff; box-shadow: 0 6px 16px rgba(0, 0, 0, .5); }
 #reintentar svg { width: 60%; }
