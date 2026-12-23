@@ -25,22 +25,22 @@
  */
 
 const NOMBRE_CARPETA = 'TelevisionRetro';
-const MINUTOS_CACHE = 60;
+const MINUTOS_CATALOGO = 60;                     // a partir de aquí la lista guardada se considera vieja y la app pide rehacerla
 const MAX_SERIES = 50;
 const MAX_CAPITULOS = 500;
 const MAX_BYTES_TROZO = 4 * 1024 * 1024;       // lo más que se entrega en una petición
 const MAX_CARATULAS_POR_PETICION = 25;
 const MAX_BYTES_CARATULA = 2 * 1024 * 1024;
-const MAX_CUERPO = 4096;
+const MAX_CUERPO = 4096;                         // tamaño máximo de una petición
 const MAX_FALLOS_PIN = 5;                        // PIN mal seguidos antes de esperar
-const MINUTOS_ESPERA_PIN = 5;                         // tamaño máximo de una petición
+const MINUTOS_ESPERA_PIN = 5;
+const LETRAS_POR_PROPIEDAD = 4000;               // cada propiedad del script admite 9 KB
 const URL_APP = 'https://clbrs.github.io/television-retro/';
 
 function instalar() {
   const raiz = buscarCarpeta_(NOMBRE_CARPETA);
   PropertiesService.getScriptProperties().setProperty('RAIZ_ID', raiz.getId());
-  CacheService.getScriptCache().remove('catalogo');
-  const cat = construirCatalogo_();
+  const cat = rehacerCatalogo_();
   cat.series.forEach(function (s) {
     Logger.log('%s: %s capítulos (%s sin carátula)%s', s.nombre, s.capitulos.length,
       s.capitulos.filter(function (c) { return !c.caratula; }).length, s.portada ? '' : ', sin serie.jpg');
@@ -59,8 +59,7 @@ function generarClave() {
 }
 
 function actualizar() {
-  CacheService.getScriptCache().remove('catalogo');
-  const cat = catalogo_();
+  const cat = rehacerCatalogo_();
   Logger.log('Catálogo actualizado: %s series, %s capítulos.', cat.series.length,
     cat.series.reduce(function (n, s) { return n + s.capitulos.length; }, 0));
 }
@@ -75,7 +74,9 @@ function probar() {
   const m = Utilities.base64Decode(pide({ a: 'trozo', v: c.video, d: c.bytes - 1000, h: c.bytes - 1 }));
   Logger.log('%s series; %s: %s capítulos; trozo inicial %s bytes (%s), trozo final %s bytes',
     cat.series.length, s.nombre, s.capitulos.length, t.length, Utilities.newBlob(t.slice(4, 8)).getDataAsString(), m.length);
+  const props = PropertiesService.getScriptProperties(), antes = props.getProperty('E_' + s.id);   // para no perder por dónde van los niños
   Logger.log('Guardar: %s; estado: %s', pide({ a: 'guardar', s: s.id, n: c.n, t: 0 }), pide({ a: 'estado', s: s.id }));
+  if (antes) props.setProperty('E_' + s.id, antes); else props.deleteProperty('E_' + s.id);
   Logger.log('Sin clave: %s; trozo demasiado grande: %s', doPost({ postData: { contents: '{"k":"x","a":"catalogo"}' } }).getContent(),
     pide({ a: 'trozo', v: c.video, d: 0, h: MAX_BYTES_TROZO }));
 }
@@ -85,7 +86,9 @@ function doGet() {
   return texto_('no');
 }
 
-// La app pide todo por POST con la clave en el cuerpo (nunca en la dirección).
+// La app pide todo por POST con la clave en el cuerpo (nunca en la dirección). Respuestas que no son datos:
+//   'no' = la clave no vale (solo eso) · '!fallo' = Drive o Google han fallado, se puede repetir
+//   '!cambio' = ese fichero ya no está en el catálogo · '!mal' = petición mal hecha
 function doPost(e) {
   let pet;
   try {
@@ -99,6 +102,7 @@ function doPost(e) {
   try {
     switch (pet.a) {
       case 'catalogo': return json_(catalogoParaApp_());
+      case 'refrescar': return json_(refrescar_());
       case 'caratulas': return caratulas_(pet.ids);
       case 'trozo': return trozo_(pet.v, pet.d, pet.h);
       case 'estado': return json_(estado_(pet.s));
@@ -108,8 +112,9 @@ function doPost(e) {
     }
   } catch (err) {
     console.error(err);   // el detalle se queda en el registro del script, nunca va a la app
+    return texto_('!fallo');
   }
-  return texto_('no');
+  return texto_('!mal');
 }
 
 function claveValida_(k) {
@@ -169,19 +174,74 @@ function cambiarPines() {
 
 // ---------- Catálogo ----------
 
+// Recorrer Drive para hacer la lista tarda de 10 a 25 segundos, así que nunca se hace mientras la app espera otra cosa:
+// la última lista queda guardada en las propiedades del script (y en la caché) y solo se rehace con refrescar_() o actualizar().
+let catalogoEnMano_ = null;   // dura lo que dura una petición
+
 function catalogo_() {
+  if (catalogoEnMano_) return catalogoEnMano_;
   const cache = CacheService.getScriptCache();
-  const guardado = cache.get('catalogo');
-  if (guardado) return JSON.parse(guardado);
+  let json = cache.get('catalogo');
+  if (!json) {
+    json = leerCatalogoGuardado_();
+    if (!json) return rehacerCatalogo_();
+    ponerEnCache_(json);
+  }
+  catalogoEnMano_ = JSON.parse(json);
+  return catalogoEnMano_;
+}
+
+function rehacerCatalogo_() {
   const cat = construirCatalogo_();
+  if (!cat.series.length) throw new Error('No hay ninguna serie con capítulos: se deja la lista que había.');
   const json = JSON.stringify(cat);
-  if (json.length < 100000) cache.put('catalogo', json, MINUTOS_CACHE * 60);
+  const props = PropertiesService.getScriptProperties();
+  const viejas = props.getKeys().filter(function (k) { return k.indexOf('CAT_') === 0; });
+  const v = String(Date.now()), partes = Math.ceil(json.length / LETRAS_POR_PROPIEDAD), nuevas = {};
+  for (let i = 0; i < partes; i++) nuevas['CAT_' + v + '_' + i] = json.substr(i * LETRAS_POR_PROPIEDAD, LETRAS_POR_PROPIEDAD);
+  nuevas.CAT = JSON.stringify({ v: v, partes: partes });
+  props.setProperties(nuevas);                                   // primero lo nuevo...
+  viejas.forEach(function (k) { props.deleteProperty(k); });     // ...y después se quita lo viejo
+  ponerEnCache_(json);
+  catalogoEnMano_ = cat;
   return cat;
+}
+
+function leerCatalogoGuardado_() {
+  try {
+    const todo = PropertiesService.getScriptProperties().getProperties();
+    if (!todo.CAT) return null;
+    const m = JSON.parse(todo.CAT);
+    let json = '';
+    for (let i = 0; i < m.partes; i++) json += todo['CAT_' + m.v + '_' + i];
+    JSON.parse(json);        // si faltara un trozo, fallaría aquí y se rehace entera
+    return json;
+  } catch (err) { console.error(err); return null; }
+}
+
+function ponerEnCache_(json) {
+  try { CacheService.getScriptCache().put('catalogo', json, 21600); }
+  catch (err) { CacheService.getScriptCache().remove('catalogo'); }   // no cabe (100 KB): se lee de las propiedades
+}
+
+function catalogoViejo_() {
+  return !(Date.now() - Date.parse(catalogo_().generado) < MINUTOS_CATALOGO * 60000);
+}
+
+// La app lo pide de fondo cuando la lista es vieja o cuando un vídeo ha cambiado. Como mucho, una vez por minuto.
+function refrescar_() {
+  const cache = CacheService.getScriptCache();
+  if (!cache.get('rehaciendo')) {
+    cache.put('rehaciendo', '1', 60);
+    rehacerCatalogo_();
+  }
+  return catalogoParaApp_();
 }
 
 // A la app solo le hace falta esto (sin tamaños ni nada más de Drive).
 function catalogoParaApp_() {
   return {
+    vieja: catalogoViejo_(),
     series: catalogo_().series.map(function (s) {
       return {
         id: s.id, nombre: s.nombre, portada: s.portada, ajuste: s.ajuste,
@@ -274,7 +334,7 @@ function idValido_(id) { return typeof id === 'string' && /^[A-Za-z0-9_-]{10,100
 // ---------- Ficheros ----------
 
 function caratulas_(ids) {
-  if (!Array.isArray(ids)) return texto_('no');
+  if (!Array.isArray(ids)) return texto_('!mal');
   const ok = permitidos_().imagenes;
   const out = {};
   ids.slice(0, MAX_CARATULAS_POR_PETICION).forEach(function (id) {
@@ -293,10 +353,11 @@ function caratulas_(ids) {
 
 // Un trozo del vídeo: bytes d..h (ambos incluidos), pedidos a Drive por rango.
 function trozo_(v, d, h) {
-  if (!idValido_(v)) return texto_('no');
+  if (!idValido_(v)) return texto_('!mal');
   const tam = permitidos_().videos[v];
-  if (!tam || !Number.isSafeInteger(d) || !Number.isSafeInteger(h)) return texto_('no');
-  if (d < 0 || h < d || h >= tam || h - d + 1 > MAX_BYTES_TROZO) return texto_('no');
+  if (!tam) return texto_('!cambio');
+  if (!Number.isSafeInteger(d) || !Number.isSafeInteger(h)) return texto_('!mal');
+  if (d < 0 || h < d || h >= tam || h - d + 1 > MAX_BYTES_TROZO) return texto_('!mal');
   const r = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(v) + '?alt=media', {
     headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken(), Range: 'bytes=' + d + '-' + h },
     muteHttpExceptions: true, followRedirects: true
@@ -304,32 +365,33 @@ function trozo_(v, d, h) {
   const cod = r.getResponseCode();
   let bytes = r.getContent();
   if (cod === 200 && bytes.length === tam) bytes = bytes.slice(d, h + 1);   // por si Drive ignorara el rango
-  else if (cod !== 206) { console.error('Drive respondió ' + cod); return texto_('no'); }
-  if (bytes.length !== h - d + 1) return texto_('no');
+  else if (cod !== 206) { console.error('Drive respondió ' + cod); return texto_(cod === 404 ? '!cambio' : '!fallo'); }
+  if (bytes.length !== h - d + 1) return texto_('!fallo');
   return texto_(Utilities.base64Encode(bytes));
 }
 
 // ---------- Por dónde va cada canal (compartido entre todos los aparatos) ----------
 
+// No mira el catálogo a propósito: la app espera esta respuesta para empezar y tiene que ser rápida siempre.
 function estado_(serie) {
   const props = PropertiesService.getScriptProperties();
-  const b = props.getProperty('BLOQUEO') === '1';     // la tele está esperando un PIN (vale para todos los canales)
-  if (!idValido_(serie) || !permitidos_().series[serie]) return { b: b };
-  const v = props.getProperty('E_' + serie);
-  if (!v) return { b: b };
+  const r = { b: props.getProperty('BLOQUEO') === '1', ahora: Date.now() };     // b: la tele está esperando un PIN (vale para todos los canales)
+  const v = idValido_(serie) ? props.getProperty('E_' + serie) : null;
+  if (!v) return r;
   try {
     const e = JSON.parse(v);
-    return { n: e.n, t: e.t, ts: e.ts, b: b };
-  } catch (err) { return { b: b }; }
+    r.n = e.n; r.t = e.t; r.ts = e.ts;
+  } catch (err) { /* sin posición guardada */ }
+  return r;
 }
 
 function guardar_(serie, n, t) {
-  if (!idValido_(serie)) return texto_('no');
+  if (!idValido_(serie)) return texto_('!mal');
   const caps = permitidos_().series[serie];
-  if (!caps || !Number.isInteger(n) || !caps[n]) return texto_('no');
-  if (typeof t !== 'number' || !isFinite(t) || t < 0 || t > 6 * 3600) return texto_('no');
+  if (!caps || !Number.isInteger(n) || !caps[n]) return texto_('!mal');
+  if (typeof t !== 'number' || !isFinite(t) || t < 0 || t > 6 * 3600) return texto_('!mal');
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(5000)) return texto_('no');
+  if (!lock.tryLock(5000)) return texto_('!fallo');
   try {
     PropertiesService.getScriptProperties().setProperty('E_' + serie,
       JSON.stringify({ n: n, t: Math.round(t * 10) / 10, ts: Date.now() }));

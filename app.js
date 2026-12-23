@@ -15,6 +15,9 @@ const SEGUNDOS_POR_DELANTE = 60;                // cuánto vídeo se tiene carga
 const SEGUNDOS_POR_DETRAS = 20;                 // lo ya visto que se conserva (el resto se libera)
 const GUARDAR_CADA_MS = 20000;                  // cada cuánto se avisa al script de por dónde va
 const PULSACION_REINICIAR_MS = 1600;
+const TOPE_PETICION_MS = 60000;                 // si el script no contesta en este tiempo, se vuelve a pedir
+const ESPERAS_REINTENTO_MS = [2000, 5000, 10000, 30000, 60000];   // cuando falla el vídeo, se reintenta solo
+const esperaTras = intento => Math.min(1000 * 2 ** intento, 15000);
 
 const leer = (k, def) => { try { return JSON.parse(localStorage.getItem(k)) ?? def; } catch { return def; } };
 const escribir = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* sin almacenamiento: la app sigue */ } };
@@ -35,21 +38,52 @@ window.addEventListener('hashchange', () => { if (claveDesdeEnlace()) location.r
 const clave = () => { const k = leer(LS_CLAVE, ''); return typeof k === 'string' && FORMATO_CLAVE.test(k) ? k : ''; };
 
 class SinPermiso extends Error {}
+// motivo: 'internet' | 'servidor' | 'cambio' (ese vídeo ya no está en el catálogo) | 'video'
+class Fallo extends Error { constructor(motivo, detalle) { super(detalle || motivo); this.motivo = motivo; } }
+const cancelado = () => new DOMException('cancelado', 'AbortError');
+
+async function llamarUnaVez(k, a, extra, { keepalive, signal }) {
+  const corte = new AbortController();
+  let tarda = false;
+  const reloj = setTimeout(() => { tarda = true; corte.abort(); }, TOPE_PETICION_MS);
+  const alCancelar = () => corte.abort();
+  if (signal) { if (signal.aborted) corte.abort(); else signal.addEventListener('abort', alCancelar, { once: true }); }
+  try {
+    const r = await fetch(URL_SCRIPT, {
+      method: 'POST', cache: 'no-store', credentials: 'omit', keepalive: !!keepalive, signal: corte.signal,
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },   // sin preflight: Apps Script no lo admite
+      body: JSON.stringify({ k, a, ...extra })
+    });
+    if (!r.ok) throw new Fallo('servidor', 'respuesta ' + r.status);
+    return (await r.text()).trim();
+  } catch (e) {
+    if (e instanceof Fallo) throw e;
+    if (tarda) throw new Fallo('servidor', 'tarda demasiado');
+    if (signal && signal.aborted) throw cancelado();
+    throw new Fallo('internet', a);
+  } finally {
+    clearTimeout(reloj);
+    if (signal) signal.removeEventListener('abort', alCancelar);
+  }
+}
 async function llamar(a, extra, opciones = {}) {
   const k = clave();
   if (!k) throw new SinPermiso();
-  if (!URL_SCRIPT) throw new Error('sin script');
-  const r = await fetch(URL_SCRIPT, {
-    method: 'POST', cache: 'no-store', credentials: 'omit', keepalive: !!opciones.keepalive, signal: opciones.signal,
-    headers: { 'Content-Type': 'text/plain;charset=utf-8' },   // sin preflight: Apps Script no lo admite
-    body: JSON.stringify({ k, a, ...extra })
-  });
-  if (!r.ok) throw new Error('script ' + r.status);
-  const t = (await r.text()).trim();
-  if (t === 'no') throw new SinPermiso();
+  if (!URL_SCRIPT) throw new Fallo('servidor', 'sin script');
+  let t = await llamarUnaVez(k, a, extra, opciones);
+  if (t === 'no') {   // «clave no válida»: se confirma antes de pedírsela a nadie, por si fue un tropiezo de Google
+    await esperar(1500);
+    if (opciones.signal && opciones.signal.aborted) throw cancelado();
+    t = await llamarUnaVez(k, a, extra, opciones);
+    if (t === 'no') throw new SinPermiso();
+  }
+  if (t[0] === '!') throw new Fallo(t === '!cambio' ? 'cambio' : 'servidor', a + ' ' + t.slice(0, 20));   // la clave vale, pero algo ha fallado
   return t;
 }
-const llamarJSON = async (a, extra, op) => JSON.parse(await llamar(a, extra, op));
+async function llamarJSON(a, extra, op) {
+  const t = await llamar(a, extra, op);
+  try { return JSON.parse(t); } catch { throw new Fallo('servidor', a + ': respuesta rara'); }
+}
 
 function base64ABytes(b64, maximo) {
   if (typeof b64 !== 'string' || b64.length > maximo * 1.4 + 8 || !/^[A-Za-z0-9+/]*={0,2}$/.test(b64)) throw new Error('datos no válidos');
@@ -74,8 +108,30 @@ $('#form-clave').addEventListener('submit', e => {
   cargarCatalogo();
 });
 
-function avisoSinConexion(si) { $('#aviso').classList.toggle('visible', !!si); }
-$('#reintentar').addEventListener('click', () => { avisoSinConexion(false); if (canal) sintonizar(true); else cargarCatalogo(); });
+// ---------- Aviso de fallo: dice el motivo y se puede pulsar para reintentar ya ----------
+const TEXTOS_FALLO = {
+  internet: 'Sin conexión a internet',
+  servidor: 'Google no contesta',
+  cambio: 'Este capítulo ha cambiado',
+  video: 'No se puede ver el vídeo'
+};
+const motivoDe = e => (e instanceof Fallo ? e.motivo : 'video');
+function avisar(e) {
+  const motivo = motivoDe(e), nuevo = !$('#aviso').classList.contains('visible');
+  $('#aviso').classList.toggle('sin-internet', motivo === 'internet');
+  $('#aviso-motivo').textContent = TEXTOS_FALLO[motivo];
+  $('#aviso-detalle').textContent = String((e && e.message) || '').slice(0, 80);
+  $('#aviso').classList.add('visible');
+  if (nuevo && MODO_TV && $('#pin').hidden && $('#selector').hidden) $('#reintentar').focus();
+}
+function quitarAviso() { $('#aviso').classList.remove('visible'); }
+$('#reintentar').addEventListener('click', () => {
+  quitarAviso();
+  reintentos = 0;
+  if (!canal) cargarCatalogo();
+  else if (canal.cap) sintonizar(true);
+  else entrarEnCanal(canal.serie);
+});
 
 // ---------- Catálogo (viene de fuera: se trata como no fiable) ----------
 const ID_DRIVE = /^[A-Za-z0-9_-]{10,100}$/;
@@ -99,20 +155,34 @@ function limpiarCatalogo(cat) {
 }
 
 let series = [];
+function ponerCatalogo(cat) {
+  const limpio = limpiarCatalogo(cat);
+  if (!limpio.length || JSON.stringify(limpio) === JSON.stringify(series)) return;   // nada nuevo: no se repinta (en la tele se perdería el foco)
+  escribir(LS_CAT, { series: limpio });
+  series = limpio;
+  pintarMenu();
+}
+let turnoCatalogo = 0;
 async function cargarCatalogo() {
-  const guardado = limpiarCatalogo(leer(LS_CAT, null));
-  if (guardado.length) { series = guardado; pintarMenu(); }
+  const turno = ++turnoCatalogo;
+  if (!series.length) ponerCatalogo(leer(LS_CAT, null));
   if (!clave()) { mostrarCandado(false); return; }
-  try {
-    const cat = await llamarJSON('catalogo');
-    const limpio = limpiarCatalogo(cat);
-    escribir(LS_CAT, { series: limpio });
-    series = limpio;
-    pintarMenu();
-    avisoSinConexion(false);
-  } catch (e) {
-    if (e instanceof SinPermiso) { escribir(LS_CLAVE, ''); mostrarCandado(true); }
-    else if (!series.length) avisoSinConexion(true);
+  for (let intento = 0; turno === turnoCatalogo; intento++) {
+    try {
+      const cat = await llamarJSON('catalogo');
+      if (turno !== turnoCatalogo) return;
+      ponerCatalogo(cat);
+      if (!canal) quitarAviso();
+      // el script contesta enseguida con la lista que tenía; si ya es vieja, se le pide que la rehaga mientras tanto
+      if (cat && cat.vieja === true) llamarJSON('refrescar').then(ponerCatalogo).catch(() => {});
+      return;
+    } catch (e) {
+      if (turno !== turnoCatalogo) return;
+      if (e instanceof SinPermiso) { mostrarCandado(true); return; }   // la clave no se borra: se queda hasta que se meta otra
+      if (series.length) return;                                        // con la lista guardada en el aparato ya se puede seguir
+      avisar(e);
+      await esperar(esperaTras(intento + 1));
+    }
   }
 }
 
@@ -167,6 +237,7 @@ async function cargarImagenesPendientes() {
 function crearTele() { return $('#plantilla-tele').content.firstElementChild.cloneNode(true); }
 function pintarMenu() {
   const ul = $('#canales');
+  const enfocado = [...ul.querySelectorAll('.canal-boton')].indexOf(document.activeElement);
   ul.replaceChildren();
   series.forEach(s => {
     const li = document.createElement('li');
@@ -180,6 +251,7 @@ function pintarMenu() {
     li.append(b);
     ul.append(li);
   });
+  if (enfocado >= 0) { const b = ul.querySelectorAll('.canal-boton')[enfocado]; if (b) b.focus(); }
 }
 
 // ---------- Nieve de la tele (mientras sintoniza o falla la señal) ----------
@@ -276,14 +348,15 @@ async function pedirBytes(cap, d, h, signal) {
   for (let intento = 0; ; intento++) {
     try {
       const b = base64ABytes(await llamar('trozo', { v: cap.video, d, h }, { signal }), 4 * 1024 * 1024);
-      if (b.length !== h - d + 1) throw new Error('trozo incompleto');
-      avisoSinConexion(false);
+      if (b.length !== h - d + 1) throw new Fallo('servidor', 'trozo incompleto');
+      quitarAviso();
       return b;
     } catch (e) {
-      if (e instanceof SinPermiso || (signal && signal.aborted)) throw e;
-      if (intento >= 2) avisoSinConexion(true);
-      await esperar(Math.min(1000 * 2 ** intento, 15000));
-      if (signal && signal.aborted) throw new DOMException('cancelado', 'AbortError');
+      if (signal && signal.aborted) throw cancelado();
+      if (e instanceof SinPermiso || (e instanceof Fallo && e.motivo === 'cambio')) throw e;
+      if (intento >= 2) avisar(e instanceof Fallo ? e : new Fallo('servidor', e.message));
+      await esperar(esperaTras(intento));
+      if (signal && signal.aborted) throw cancelado();
     }
   }
 }
@@ -336,12 +409,17 @@ async function meterSiguienteTrozo(e) {
       bytes.set(await pedirBytes(e.cap, p, q, e.control.signal), p - d);
     }
   }
-  if (emision !== e) return;
   for (let intento = 0; ; intento++) {
+    if (emision !== e) return;
     try { await anadir(e, bytes); break; }
     catch (x) {
-      if (x && x.name === 'QuotaExceededError' && intento < 3) { await quitar(e, 0, Math.max(0, video.currentTime - 5)); continue; }
-      throw x;
+      if (!x || x.name !== 'QuotaExceededError') throw x;
+      // Memoria de vídeo llena (teles justas): se suelta lo ya visto y, si aún queda por ver, se espera a que se vaya gastando.
+      const t = video.currentTime;
+      await quitar(e, 0, Math.max(0, t - 5));
+      if (finCargado(t) - t > 8) { await esperar(2000); intento = 0; continue; }
+      if (intento >= 5) throw new Fallo('video', 'memoria llena');
+      await esperar(300);
     }
   }
   e.sig = ultimo + 1;
@@ -362,11 +440,40 @@ async function bucleDeCarga(e) {
     }
   } catch (x) {
     if (emision !== e || x.name === 'AbortError') return;
-    if (x instanceof SinPermiso) { mostrarCandado(true); return; }
-    console.error(x);
-    avisoSinConexion(true);
+    falloEmision(x);
   }
 }
+
+// El capítulo no puede seguir: se dice por qué y se vuelve a intentar solo, por donde iba.
+let reintentos = 0, relojReintento = 0, sonandoDesde = 0;
+async function falloEmision(x) {
+  const c = canal;
+  const enPausa = $('#canal').classList.contains('en-pausa');
+  pararEmision();
+  clearTimeout(relojReintento);
+  relojReintento = 0;
+  if (x instanceof SinPermiso) { mostrarCandado(true); return; }
+  console.error(x);
+  if (!c) return;
+  mostrarNieve('fuerte');
+  avisar(x);
+  if (motivoDe(x) === 'cambio') {   // el fichero se sustituyó en Drive: lista nueva y mismo número de capítulo
+    try { ponerCatalogo(await llamarJSON('refrescar')); } catch { /* se reintenta igualmente */ }
+    if (canal !== c) return;
+    const serie = series.find(s => s.id === c.serie.id), cap = serie && c.cap && capituloDe(serie, c.cap.n);
+    if (cap) { c.serie = serie; c.cap = cap; }
+  }
+  if (enPausa) return;               // al darle a ver se vuelve a sintonizar
+  if (motivoDe(x) === 'video' && reintentos >= 6) return;   // no hay manera: queda el aviso para pulsarlo
+  const ms = ESPERAS_REINTENTO_MS[Math.min(reintentos++, ESPERAS_REINTENTO_MS.length - 1)];
+  relojReintento = setTimeout(() => {
+    relojReintento = 0;
+    if (canal === c && !emision && $('#pin').hidden && $('#selector').hidden) sintonizar(false);
+  }, ms);
+}
+video.addEventListener('error', () => {
+  if (emision && video.error) falloEmision(new Fallo('video', `código ${video.error.code} ${video.error.message || ''}`));
+});
 
 async function emitir(cap, t, enGesto) {
   pararEmision();
@@ -381,7 +488,7 @@ async function emitir(cap, t, enGesto) {
   if (emision !== e) return;
   e.cab = await leerCabecera(cap, e.control.signal);
   if (emision !== e) return;
-  if (!MS.isTypeSupported(e.cab.tipo)) throw new Error('este aparato no puede reproducir ' + e.cab.tipo);
+  if (!MS.isTypeSupported(e.cab.tipo)) throw new Fallo('video', 'este aparato no admite ' + e.cab.tipo);
   e.sb = e.ms.addSourceBuffer(e.cab.tipo);
   e.ms.duration = e.cab.frags[e.cab.frags.length - 1].t1;
   await anadir(e, e.cab.init);
@@ -399,14 +506,27 @@ let canal = null;            // { serie, cap, t }
 const estadoLocal = id => { const v = leer(LS_ESTADO + id, null); return v && typeof v === 'object' ? v : {}; };
 function capituloDe(serie, n) { return serie.capitulos.find(c => c.n === n) || null; }
 
-async function posicionGuardada(serie) {
+// Se espera siempre a lo que diga el script: sin eso podría empezar por una posición vieja, guardarla encima de la buena
+// y saltarse el PIN que otro aparato tuviera pendiente. (Sin el script tampoco hay vídeo, así que no se pierde nada.)
+async function posicionGuardada(c) {
+  const serie = c.serie;
+  let remoto;
+  for (let intento = 0; ; intento++) {
+    try { remoto = await llamarJSON('estado', { s: serie.id }); break; }
+    catch (e) {
+      if (canal !== c) throw cancelado();
+      if (e instanceof SinPermiso) throw e;
+      if (intento >= 1) avisar(e);
+      await esperar(esperaTras(intento));
+      if (canal !== c) throw cancelado();
+    }
+  }
+  if (canal !== c) throw cancelado();
+  quitarAviso();
+  if (remoto.b === true) bloquear(false);   // otro aparato acabó un capítulo: también aquí hace falta el PIN
   const local = estadoLocal(serie.id);
-  let mejor = local;
-  try {
-    const remoto = await Promise.race([llamarJSON('estado', { s: serie.id }), esperar(4000).then(() => null)]);
-    if (remoto && remoto.b === true) bloquear(false);   // otro aparato acabó un capítulo: también aquí hace falta el PIN
-    if (remoto && Number.isInteger(remoto.n) && (!local.ts || (Number(remoto.ts) || 0) >= local.ts)) mejor = remoto;
-  } catch (e) { if (e instanceof SinPermiso) throw e; }
+  const desfase = Number.isFinite(remoto.ahora) ? Date.now() - remoto.ahora : 0;   // por si el reloj del aparato va mal
+  const mejor = Number.isInteger(remoto.n) && (!local.ts || (Number(remoto.ts) || 0) >= local.ts - desfase) ? remoto : local;
   const cap = capituloDe(serie, Number(mejor.n)) || serie.capitulos[0];
   const t = cap.n === Number(mejor.n) && typeof mejor.t === 'number' && isFinite(mejor.t) ? Math.max(0, mejor.t) : 0;
   return { cap, t };
@@ -423,20 +543,21 @@ function guardarPosicion(alScript) {
   }
 }
 video.addEventListener('timeupdate', () => {
-  if (!canal || video.paused) return;
+  if (!canal || video.paused || !emision || !emision.listo) return;   // hasta estar colocado, el tiempo vale 0 y no hay que guardarlo
+  if (reintentos && Date.now() - sonandoDesde > 10000) reintentos = 0;
   canal.t = video.currentTime;
   guardarPosicion(Date.now() - ultimoEnvio > GUARDAR_CADA_MS);
 });
 
 function ponerPausa(si) { $('#canal').classList.toggle('en-pausa', si); }
-video.addEventListener('playing', () => { ponerPausa(false); mostrarNieve(false); pedirPantallaEncendida(); clearTimeout(senalTimer); });
+video.addEventListener('playing', () => { sonandoDesde = Date.now(); if (emision && emision.listo) quitarAviso(); ponerPausa(false); mostrarNieve(false); pedirPantallaEncendida(); clearTimeout(senalTimer); });
 video.addEventListener('pause', soltarPantallaEncendida);
 let senalTimer = 0;
 video.addEventListener('waiting', () => { clearTimeout(senalTimer); senalTimer = setTimeout(() => { if (canal && !video.paused) mostrarNieve('suave'); }, 1500); });
 video.addEventListener('ended', () => { if (canal) aContinuacion(); });
 
 async function entrarEnCanal(serie) {
-  canal = { serie, cap: null, t: 0 };
+  const c = canal = { serie, cap: null, t: 0 };
   video.classList.toggle('entera', serie.ajuste === 'entera');   // imagen más ancha que 4:3: se ve entera
   $('#menu').hidden = true;
   $('#canal').hidden = false;
@@ -450,14 +571,15 @@ async function entrarEnCanal(serie) {
   video.muted = false;
   video.play().catch(() => {});
   try {
-    const { cap, t } = await posicionGuardada(serie);
-    if (canal?.serie !== serie) return;
-    canal.cap = cap; canal.t = t;
+    const { cap, t } = await posicionGuardada(c);
+    if (canal !== c) return;
+    c.cap = cap; c.t = t;
     ponerImagen($('#siguiente'), cap.caratula);
     if (bloqueado()) { mostrarCaratula(); mostrarPin(); return; }
     await sintonizar(false);
   } catch (e) {
-    if (e instanceof SinPermiso) mostrarCandado(true); else { console.error(e); avisoSinConexion(true); }
+    if (canal !== c || e.name === 'AbortError') return;
+    if (e instanceof SinPermiso) mostrarCandado(true); else { console.error(e); avisar(e); }
   }
 }
 
@@ -465,16 +587,21 @@ async function sintonizar(enGesto) {
   if (!canal || !canal.cap) return;
   if (bloqueado()) { mostrarCaratula(); mostrarPin(); return; }
   const c = canal;
+  clearTimeout(relojReintento);
+  relojReintento = 0;
   mostrarNieve('fuerte');
+  let e = null;
   try {
-    await emitir(c.cap, c.t, enGesto);
-    if (canal !== c) return;
+    const emitiendo = emitir(c.cap, c.t, enGesto);
+    e = emision;
+    await emitiendo;
+    if (canal !== c || emision !== e) return;
     $('#siguiente').classList.remove('visible');
     try { await video.play(); }
-    catch { ponerPausa(true); mostrarNieve(false); }   // el navegador pide un toque: sale el botón de ver
-  } catch (e) {
-    if (canal !== c || e.name === 'AbortError') return;
-    if (e instanceof SinPermiso) mostrarCandado(true); else { console.error(e); avisoSinConexion(true); }
+    catch (x) { if (x.name === 'NotAllowedError') { ponerPausa(true); mostrarNieve(false); } }   // el navegador pide un toque: sale el botón de ver
+  } catch (x) {
+    if (canal !== c || emision !== e || x.name === 'AbortError') return;
+    falloEmision(x);
   }
 }
 
@@ -526,8 +653,8 @@ function pintarPin() {
 }
 function mostrarPin(para = null) {
   if (para && !pinPara && $('#pin').hidden) {
-    seguiaViendo = !video.paused;
-    if (seguiaViendo) { video.pause(); guardarPosicion(true); }
+    seguiaViendo = !video.paused || !!relojReintento;
+    if (!video.paused) { video.pause(); guardarPosicion(true); }
   }
   pinPara = para;
   $('#pin').classList.toggle('voluntario', !!para);
@@ -541,7 +668,8 @@ function ocultarPin() { $('#pin').hidden = true; pinTecleado = ''; pinPara = nul
 // Vuelve a como estaba antes de abrir el PIN o el selector.
 function reanudar() {
   if (!canal || !canal.cap || bloqueado()) return;
-  if (seguiaViendo && emision) { ponerPausa(false); video.play().catch(() => ponerPausa(true)); }
+  if (seguiaViendo && !emision) { ponerPausa(false); sintonizar(true); }
+  else if (seguiaViendo) { ponerPausa(false); video.play().catch(() => ponerPausa(true)); }
   seguiaViendo = false;
 }
 function cancelarPin() {
@@ -562,6 +690,7 @@ async function teclaPin(t) {
   $('#pin').classList.add('comprobando');
   try {
     const r = await llamar('pin', { p: pinTecleado });
+    quitarAviso();
     if (r === 'ok') {
       escribir(LS_BLOQUEO, false);
       const para = pinPara;
@@ -576,7 +705,7 @@ async function teclaPin(t) {
       pintarPin();
     }
   } catch (e) {
-    if (e instanceof SinPermiso) mostrarCandado(true); else avisoSinConexion(true);
+    if (e instanceof SinPermiso) mostrarCandado(true); else avisar(e);
     pinTecleado = '';
     pintarPin();
   } finally {
@@ -638,6 +767,10 @@ function salirDelCanal() {
   if (!canal) return;
   guardarPosicion(true);
   canal = null;
+  clearTimeout(relojReintento);
+  relojReintento = 0;
+  reintentos = 0;
+  quitarAviso();
   ocultarPin();
   cerrarSelector(false);
   seguiaViendo = false;
@@ -727,7 +860,8 @@ function botonesActivos() {
   else if (!$('#canal').hidden) raiz = $('#canal');
   else raiz = $('#menu');
   const pinVisible = !$('#pin').hidden;
-  return [...raiz.querySelectorAll('button, input')]
+  const aviso = raiz.id !== 'candado' && $('#aviso').classList.contains('visible') ? [$('#reintentar')] : [];
+  return [...raiz.querySelectorAll('button, input'), ...aviso]
     .filter(el => visible(el) && !(pinVisible && el.id === 'tocar-play'));   // con el PIN delante, el botón de ver queda tapado
 }
 // Mueve el foco al botón más cercano en la dirección de la flecha.
@@ -787,5 +921,5 @@ if (MODO_TV) {
 
 // ---------- Arranque ----------
 if ('serviceWorker' in navigator && !MODO_PRUEBA) navigator.serviceWorker.register('sw.js').catch(() => {});
-if (!MS) { avisoSinConexion(true); console.error('Este navegador no admite MediaSource'); }
+if (!MS) avisar(new Fallo('video', 'este navegador no admite MediaSource'));
 cargarCatalogo();

@@ -215,10 +215,14 @@ button:focus-visible { outline: 4px solid #f2c879; outline-offset: 4px; }
 .modo-tv { cursor: none; }
 
 /* ---------- Avisos ---------- */
-#aviso { position: fixed; left: 18px; top: 18px; display: none; z-index: 6; }   /* arriba a la izquierda: abajo a la derecha tapaba «elegir capítulo» */
-#aviso.visible { display: block; }
-#reintentar { display: grid; place-items: center; width: 72px; height: 72px; border-radius: 50%; background: var(--rojo); color: #fff; box-shadow: 0 6px 16px rgba(0, 0, 0, .5); }
+/* arriba a la izquierda: abajo a la derecha tapaba «elegir capítulo» */
+#aviso { position: fixed; left: 18px; top: 18px; display: none; align-items: center; z-index: 6; max-width: calc(100vw - 36px); }
+#aviso.visible { display: flex; }
+#reintentar { flex: none; position: relative; z-index: 1; display: grid; place-items: center; width: 72px; height: 72px; border-radius: 50%; background: var(--rojo); color: #fff; box-shadow: 0 6px 16px rgba(0, 0, 0, .5); }
 #reintentar svg { width: 60%; }
+#aviso:not(.sin-internet) .icono-wifi, #aviso.sin-internet .icono-otra-vez { display: none; }
+#aviso p { margin: 0 0 0 -30px; padding: 9px 20px 9px 50px; border-radius: 0 24px 24px 0; background: #2a201a; color: #fff; font-size: 16px; line-height: 1.25; box-shadow: 0 6px 16px rgba(0, 0, 0, .5); }
+#aviso small { display: block; overflow-wrap: anywhere; color: #cdbd9c; font-size: 12px; }
 
 #candado { position: fixed; inset: 0; display: none; place-items: center; background: rgba(10, 8, 6, .92); z-index: 10; }
 #candado.visible { display: grid; }
