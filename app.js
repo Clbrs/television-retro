@@ -8,13 +8,14 @@ const video = $('#video');
 const params = new URLSearchParams(location.search);
 const MODO_PRUEBA = !URL_PUBLICADA || params.has('local');
 const URL_SCRIPT = (MODO_PRUEBA && params.get('script')) || URL_PUBLICADA;   // ?script= solo en pruebas locales
-const LS_CAT = 'tv.catalogo', LS_CLAVE = 'tv.clave', LS_ESTADO = 'tv.estado.', LS_BLOQUEO = 'tv.bloqueo';
+const LS_CAT = 'tv.catalogo', LS_CLAVE = 'tv.clave', LS_ESTADO = 'tv.estado.', LS_BLOQUEO = 'tv.bloqueo', LS_SIN_MARCO = 'tv.sinmarco';
 
 const BYTES_POR_PETICION = 3.5 * 1024 * 1024;  // el script entrega como mucho 4 MB por petición
 const SEGUNDOS_POR_DELANTE = 60;                // cuánto vídeo se tiene cargado por delante
 const SEGUNDOS_POR_DETRAS = 20;                 // lo ya visto que se conserva (el resto se libera)
 const GUARDAR_CADA_MS = 20000;                  // cada cuánto se avisa al script de por dónde va
 const PULSACION_REINICIAR_MS = 1600;
+const ESCONDER_MANDOS_MS = 3500;                // a pantalla completa, cuánto tardan en esconderse los mandos
 const TOPE_PETICION_MS = 60000;                 // si el script no contesta en este tiempo, se vuelve a pedir
 const ESPERAS_REINTENTO_MS = [2000, 5000, 10000, 30000, 60000];   // cuando falla el vídeo, se reintenta solo
 const esperaTras = intento => Math.min(1000 * 2 ** intento, 15000);
@@ -549,7 +550,7 @@ video.addEventListener('timeupdate', () => {
   guardarPosicion(Date.now() - ultimoEnvio > GUARDAR_CADA_MS);
 });
 
-function ponerPausa(si) { $('#canal').classList.toggle('en-pausa', si); }
+function ponerPausa(si) { $('#canal').classList.toggle('en-pausa', si); mostrarMandos(); }
 video.addEventListener('playing', () => { sonandoDesde = Date.now(); if (emision && emision.listo) quitarAviso(); ponerPausa(false); mostrarNieve(false); pedirPantallaEncendida(); clearTimeout(senalTimer); });
 video.addEventListener('pause', soltarPantallaEncendida);
 let senalTimer = 0;
@@ -570,6 +571,7 @@ async function entrarEnCanal(serie) {
   // el toque que abre el canal sirve de permiso para reproducir con sonido
   video.muted = false;
   video.play().catch(() => {});
+  ponerSinMarco(leer(LS_SIN_MARCO, false) === true);   // cada aparato recuerda cómo se dejó
   try {
     const { cap, t } = await posicionGuardada(c);
     if (canal !== c) return;
@@ -777,12 +779,86 @@ function salirDelCanal() {
   pararEmision();
   mostrarNieve(false);
   soltarPantallaEncendida();
+  salirDePantallaCompleta();
+  clearTimeout(relojMandos);
   $('#canal').hidden = true;
   $('#menu').hidden = false;
 }
 
+// ---------- Pantalla completa (sin el marco de la tele) ----------
+let relojMandos = 0;
+let completaPropia = false;   // la pantalla completa del navegador la ha pedido esta app
+const sinMarco = () => $('#canal').classList.contains('sin-marco');
+const mandosOcultos = () => $('#canal').classList.contains('mandos-ocultos');
+const enPantallaCompleta = () => document.fullscreenElement || document.webkitFullscreenElement || null;
+// Quitar el marco es cosa de la app; esconder las barras del móvil o del navegador se le pide al navegador, si sabe hacerlo.
+function ponerSinMarco(si) {
+  $('#canal').classList.toggle('sin-marco', si);
+  $('#completa').setAttribute('aria-pressed', String(si));
+  mostrarMandos();
+  if (si) entrarEnPantallaCompleta(); else salirDePantallaCompleta();
+}
+async function entrarEnPantallaCompleta() {
+  if (MODO_TV || enPantallaCompleta()) return;   // la app de la tele ya ocupa toda la pantalla
+  const raiz = document.documentElement, pedir = raiz.requestFullscreen || raiz.webkitRequestFullscreen;
+  if (!pedir) return;                            // iPhone: se queda solo sin marco
+  try {
+    completaPropia = true;
+    await pedir.call(raiz, { navigationUI: 'hide' });
+    if (!canal || !sinMarco()) { salirDePantallaCompleta(); return; }
+    await screen.orientation.lock('landscape');  // en el móvil, tumbada: de pie se vería igual de pequeña
+  } catch { if (!enPantallaCompleta()) completaPropia = false; /* sin permiso o sin giro: sigue sin marco */ }
+}
+function salirDePantallaCompleta() {
+  if (!completaPropia) return;
+  completaPropia = false;
+  try { screen.orientation.unlock(); } catch { /* no disponible */ }
+  const salir = document.exitFullscreen || document.webkitExitFullscreen;
+  if (enPantallaCompleta() && salir) Promise.resolve(salir.call(document)).catch(() => {});
+}
+// Si se sale con Escape o con el gesto de atrás del móvil, vuelve el marco.
+function cambioPantallaCompleta() {
+  if (enPantallaCompleta() || !completaPropia) return;
+  completaPropia = false;
+  try { screen.orientation.unlock(); } catch { /* no disponible */ }
+  if (document.hidden) return;                   // se ha ido a otra aplicación: al volver y darle a ver se recupera
+  if (canal && sinMarco()) { escribir(LS_SIN_MARCO, false); ponerSinMarco(false); }
+}
+document.addEventListener('fullscreenchange', cambioPantallaCompleta);
+document.addEventListener('webkitfullscreenchange', cambioPantallaCompleta);
+$('#completa').addEventListener('click', () => {
+  if (!canal) return;
+  const si = !sinMarco();
+  escribir(LS_SIN_MARCO, si);
+  ponerSinMarco(si);
+});
+
+// Los mandos se esconden solos mientras suena el capítulo; en pausa, con el PIN o con el selector se quedan.
+function mostrarMandos() {
+  clearTimeout(relojMandos);
+  $('#canal').classList.remove('mandos-ocultos');
+  if (canal && sinMarco()) relojMandos = setTimeout(esconderMandos, ESCONDER_MANDOS_MS);
+}
+function esconderMandos() {
+  const c = $('#canal');
+  if (!canal || !sinMarco() || c.classList.contains('en-pausa') || !$('#pin').hidden || !$('#selector').hidden) return;
+  if ($('#mandos').contains(document.activeElement)) $('#play').focus({ preventScroll: true });   // OK en el mando = pausa, no otro botón que no se ve
+  c.classList.add('mandos-ocultos');
+}
+let toqueSoloMuestra = false;   // con los mandos escondidos, el primer toque los saca y no pausa
+$('#canal').addEventListener('pointerdown', () => { toqueSoloMuestra = sinMarco() && mandosOcultos(); mostrarMandos(); }, true);
+$('#canal').addEventListener('click', e => { if (!toqueSoloMuestra) return; toqueSoloMuestra = false; e.stopPropagation(); e.preventDefault(); }, true);
+$('#canal').addEventListener('pointermove', e => { if (e.movementX || e.movementY) mostrarMandos(); });   // el navegador inventa movimientos de 0 píxeles
+document.addEventListener('keydown', e => {
+  if (!canal || !sinMarco()) return;
+  const estabanOcultos = mandosOcultos();
+  mostrarMandos();
+  if (estabanOcultos && e.key.startsWith('Arrow')) { e.preventDefault(); e.stopPropagation(); }   // la primera flecha solo los saca
+}, true);
+
 function alternarPausa() {
   if (!canal || !canal.cap) return;
+  if (sinMarco()) entrarEnPantallaCompleta();    // por si el móvil la quitó al cambiar de aplicación
   if (!$('#selector').hidden) return;
   if (pinPara) { cancelarPin(); return; }   // play con el PIN de pasar/elegir delante: se cancela y sigue
   if (bloqueado()) { mostrarPin(); return; }

@@ -1,7 +1,8 @@
 # Televisión Retro
 
 Una tele de los 90 para los niños: cada serie es un canal. El capítulo sigue por donde se quedó,
-se puede pausar y volver a empezar, pero no adelantar ni saltar al siguiente.
+se puede pausar y volver a empezar, pero no adelantar ni saltar al siguiente (eso pide PIN).
+Un botón quita el marco de la tele y pone el vídeo a pantalla completa; cada aparato recuerda cómo se dejó.
 
 - `index.html`, `app.js`, `app.css`, `sw.js`: la app (se instala desde Chrome).
 - `drive/Code.gs`: el script de Google Drive que entrega series, carátulas y vídeos solo con la clave.

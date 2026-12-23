@@ -98,8 +98,10 @@ button:focus-visible { outline: 4px solid #f2c879; outline-offset: 4px; }
 .boton:active, .boton.pulsado { transform: translateY(4px); box-shadow: 0 1px 0 #a8977a, 0 3px 8px rgba(0, 0, 0, .5); }
 .boton > svg { width: 52%; height: 52%; }
 .boton.grande { width: 104px; height: 104px; }
-#casa { margin-bottom: auto; }
+#completa { margin-bottom: auto; }
 #elegir { margin-top: auto; }
+#completa .icono-cerrar, .sin-marco #completa .icono-abrir { display: none; }
+.sin-marco #completa .icono-cerrar { display: block; }
 /* los botones que piden PIN llevan un candadito */
 .boton > svg.candadito {
   position: absolute; right: -5px; bottom: -5px; width: 28px; height: 28px; padding: 5px;
@@ -118,25 +120,61 @@ button:focus-visible { outline: 4px solid #f2c879; outline-offset: 4px; }
 @media (orientation: portrait) {
   #canal { grid-template-columns: 1fr; grid-template-rows: 1fr auto; }
   #mandos { flex-direction: row; padding-bottom: 18px; }
-  #casa { margin: 0 auto 0 0; }
+  #completa { margin: 0 auto 0 0; }
   #elegir { margin: 0 0 0 auto; }
 }
-@media (max-width: 520px) and (orientation: portrait) {
-  .boton { width: 58px; height: 58px; }
-  .boton.grande { width: 78px; height: 78px; }
-  #mandos { gap: 12px; }
+/* móvil de pie: no caben en una fila; arriba los de ver y abajo los demás */
+@media (max-width: 660px) and (orientation: portrait) {
+  .boton { width: 62px; height: 62px; }
+  .boton.grande { width: 82px; height: 82px; }
+  #mandos { display: grid; grid-template: "reiniciar play saltar" "casa completa elegir" / 1fr 1fr 1fr; place-items: center; gap: 14px; }
+  #mandos > .boton { margin: 0; }
 }
-@media (max-height: 600px) and (orientation: landscape) {
+@media (max-height: 660px) and (orientation: landscape) {
   .boton { width: 62px; height: 62px; }
   .boton.grande { width: 86px; height: 86px; }
   #mandos { gap: 16px; }
 }
+/* móvil tumbado: no caben en una columna */
+@media (max-height: 520px) and (orientation: landscape) {
+  #mandos { display: grid; grid-template: "casa completa" "play play" "reiniciar saltar" ". elegir" / auto auto; place-items: center; align-content: space-between; }
+  #mandos > .boton { margin: 0; }
+}
+#casa { grid-area: casa; } #completa { grid-area: completa; } #reiniciar { grid-area: reiniciar; }
+#play { grid-area: play; } #saltar { grid-area: saltar; } #elegir { grid-area: elegir; }
 @media (max-height: 420px) and (orientation: landscape) {
   .boton { width: 52px; height: 52px; }
   .boton.grande { width: 70px; height: 70px; }
   #mandos { gap: 10px; }
   .boton > svg.candadito { width: 22px; height: 22px; padding: 4px; }
 }
+
+/* ---------- Pantalla completa: sin el marco, el vídeo entero (sin deformar ni recortar) y los mandos encima ---------- */
+#canal.sin-marco { display: block; padding: 0; background: #000; }
+.sin-marco #zona-tele { position: absolute; inset: 0; z-index: 0; }
+.sin-marco #tele { width: 100%; height: 100%; aspect-ratio: auto; }
+.sin-marco #tele .marco, .sin-marco #lineas, .sin-marco #tele .pantalla::after { display: none; }
+.sin-marco #tele .pantalla { inset: 0; width: 100%; height: 100%; border-radius: 0; background: #000; }
+.sin-marco #video, .sin-marco #siguiente { object-fit: contain; }
+.sin-marco #siguiente { background: #000; }
+.sin-marco #tocar-play svg { width: min(22%, 190px); }
+.sin-marco #mandos {
+  position: absolute; z-index: 1; top: 0; right: 0; bottom: 0; transition: opacity .3s;
+  padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(20px, env(safe-area-inset-bottom)) 6px;
+}
+/* se esconden solos mientras suena; con tocar la pantalla, mover el ratón o pulsar el mando vuelven */
+.sin-marco.mandos-ocultos #mandos { opacity: 0; pointer-events: none; }
+.sin-marco.mandos-ocultos { cursor: none; }
+.sin-marco.mandos-ocultos #tele .pantalla { cursor: none; }
+/* el PIN y el selector no quedan debajo de los mandos */
+.sin-marco #pin, .sin-marco #selector { border-radius: 0; padding: 14px 136px 14px 14px; }
+@media (max-height: 660px) and (orientation: landscape) { .sin-marco #pin, .sin-marco #selector { padding-right: 116px; } }
+@media (max-height: 520px) and (orientation: landscape) { .sin-marco #pin, .sin-marco #selector { padding-right: 172px; } }
+@media (orientation: portrait) {
+  .sin-marco #mandos { top: auto; left: 0; padding: 6px 16px max(22px, env(safe-area-inset-bottom)); }
+  .sin-marco #pin, .sin-marco #selector { padding: max(24px, env(safe-area-inset-top)) 14px 144px; }
+}
+@media (max-width: 660px) and (orientation: portrait) { .sin-marco #pin, .sin-marco #selector { padding-bottom: 200px; } }
 
 /* ---------- PIN entre capítulos ---------- */
 #pin { position: absolute; inset: 0; z-index: 4; border-radius: 18px; display: grid; place-items: center; background: rgba(10, 8, 6, .55); }
@@ -205,6 +243,12 @@ button:focus-visible { outline: 4px solid #f2c879; outline-offset: 4px; }
   #pin-teclas { grid-template-columns: repeat(3, 52px); gap: 8px; }
   #pin-teclas button { height: 52px; font-size: 22px; }
   .pin-caja { gap: 8px; padding: 14px 18px; }
+}
+@media (max-height: 350px) {
+  #pin .icono-candado { display: none; }
+  #pin-teclas { grid-template-columns: repeat(3, 46px); gap: 7px; }
+  #pin-teclas button { height: 46px; font-size: 20px; }
+  .pin-caja { padding: 10px 16px 12px; }
 }
 
 /* ---------- Con el mando de la tele: el foco tiene que verse bien desde el sofá ---------- */
